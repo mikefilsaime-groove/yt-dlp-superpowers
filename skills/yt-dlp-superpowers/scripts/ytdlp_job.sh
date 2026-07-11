@@ -10,6 +10,7 @@ Usage:
   ytdlp_job.sh audio URL DEST_DIR
   ytdlp_job.sh subs URL DEST_DIR
   ytdlp_job.sh transcript URL DEST_DIR
+  ytdlp_job.sh transcript-json URL DEST_DIR
   ytdlp_job.sh transcript-md URL DEST_DIR
   ytdlp_job.sh playlist URL DEST_DIR
 
@@ -24,6 +25,11 @@ Modes:
             download audio and transcribe locally with WhisperX/Whisper.
             Also write an exact Markdown transcript from the captions or
             local transcription output.
+  transcript-json
+            Run the captions-first transcript workflow and also write a
+            machine-readable .transcript.json file with segment and word
+            timing. Caption-only word timings are estimated within each cue;
+            WhisperX word timings are preserved when present.
   transcript-md
             Convert existing captions or transcription text in DEST_DIR into
             an exact Markdown transcript without downloading anything.
@@ -214,6 +220,141 @@ print(out_path)
 PY
 }
 
+write_json_transcript() {
+  local transcript_dest="$1"
+  local transcript_url="$2"
+
+  python3 - "$transcript_dest" "$transcript_url" <<'PY'
+from pathlib import Path
+import html
+import json
+import re
+import sys
+
+dest = Path(sys.argv[1])
+url = sys.argv[2]
+
+def newest(pattern):
+    files = list(dest.glob(pattern))
+    return max(files, key=lambda path: path.stat().st_mtime) if files else None
+
+info_file = newest("*.info.json") or (dest / "metadata.json" if (dest / "metadata.json").exists() else None)
+info = {}
+if info_file:
+    try:
+        info = json.loads(info_file.read_text(encoding="utf-8"))
+    except Exception:
+        info = {}
+
+def clean(value):
+    value = re.sub(r"<\d\d:\d\d:\d\d[.,]\d+>", "", value)
+    value = re.sub(r"</?c[^>]*>", "", value)
+    value = re.sub(r"<[^>]+>", "", value)
+    return re.sub(r"\s+", " ", html.unescape(value)).strip()
+
+def seconds(value):
+    parts = value.replace(",", ".").split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    return int(parts[0]) * 60 + float(parts[1])
+
+def estimated_words(text, start, end):
+    tokens = text.split()
+    if not tokens:
+        return []
+    span = max(0.001, end - start)
+    step = span / len(tokens)
+    return [
+        {"word": token, "start": round(start + index * step, 3), "end": round(start + (index + 1) * step, 3)}
+        for index, token in enumerate(tokens)
+    ]
+
+def parse_caption(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    segments = []
+    index = 0
+    last_text = None
+    while index < len(lines):
+        line = lines[index].strip()
+        if "-->" not in line:
+            index += 1
+            continue
+        timing = line.split("-->")
+        start = seconds(timing[0].strip().split()[0])
+        end = seconds(timing[1].strip().split()[0])
+        index += 1
+        cue = []
+        while index < len(lines) and lines[index].strip():
+            cue.append(lines[index].strip())
+            index += 1
+        cue_text = clean(" ".join(cue))
+        if cue_text and cue_text != last_text:
+            segments.append({"start": round(start, 3), "end": round(end, 3), "text": cue_text, "words": estimated_words(cue_text, start, end)})
+            last_text = cue_text
+        index += 1
+    return segments
+
+def parse_whisper_json(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    segments = []
+    has_word_timing = False
+    for raw in data.get("segments", []):
+        start = float(raw.get("start", 0))
+        end = float(raw.get("end", start))
+        text = clean(str(raw.get("text", "")))
+        words = []
+        for word in raw.get("words", []) or []:
+            if word.get("start") is None or word.get("end") is None:
+                continue
+            words.append({"word": clean(str(word.get("word", ""))), "start": round(float(word["start"]), 3), "end": round(float(word["end"]), 3)})
+        if words:
+            has_word_timing = True
+        else:
+            words = estimated_words(text, start, end)
+        if text:
+            segments.append({"start": round(start, 3), "end": round(end, 3), "text": text, "words": words})
+    return segments, has_word_timing
+
+caption_files = [path for path in dest.iterdir() if path.is_file() and path.suffix.lower() in {".vtt", ".srt"}]
+caption_files.sort(key=lambda path: (0 if path.name.lower().endswith(".en.vtt") else 1, -path.stat().st_mtime))
+whisper_files = [path for path in dest.glob("*.json") if not path.name.endswith((".info.json", ".transcript.json")) and path.name != "metadata.json"]
+
+segments = []
+source = "unknown"
+confidence = "estimated"
+source_file = None
+if caption_files:
+    source_file = caption_files[0]
+    segments = parse_caption(source_file)
+    source = "youtube-captions"
+    confidence = "estimated"
+elif whisper_files:
+    source_file = max(whisper_files, key=lambda path: path.stat().st_mtime)
+    segments, has_words = parse_whisper_json(source_file)
+    source = "whisperx" if has_words else "whisper"
+    confidence = "word" if has_words else "estimated"
+
+if not segments:
+    raise SystemExit("No timed captions or Whisper JSON found for transcript-json conversion.")
+
+base = source_file.stem
+base = re.sub(r"\.(en|en-orig|[a-z]{2}(?:-[A-Z]{2})?|[a-z]{2}-orig)$", "", base)
+out_path = dest / f"{base}.transcript.json"
+payload = {
+    "schemaVersion": "1.0",
+    "videoId": info.get("id"),
+    "sourceUrl": info.get("webpage_url") or url,
+    "language": info.get("language") or "en",
+    "source": source,
+    "timingConfidence": confidence,
+    "segments": segments,
+}
+out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+print(out_path)
+PY
+}
+
 case "$mode" in
   inspect)
     run_ytdlp --dump-json --no-playlist "$url" > "$dest/metadata.json"
@@ -240,7 +381,7 @@ case "$mode" in
     md_path="$(write_markdown_transcript "$dest" "$url")"
     printf 'Saved exact Markdown transcript to %s\n' "$md_path"
     ;;
-  transcript)
+  transcript|transcript-json)
     run_ytdlp --no-playlist --skip-download --write-subs --write-auto-subs \
       --sub-langs "en.*" --write-info-json --write-thumbnail \
       -P "$dest" -o "$template" "$url" || true
@@ -248,6 +389,10 @@ case "$mode" in
     subtitle_count="$(find "$dest" -maxdepth 1 -type f \( -name '*.vtt' -o -name '*.srt' \) | wc -l | tr -d ' ')"
     if [[ "$subtitle_count" -gt 0 ]]; then
       md_path="$(write_markdown_transcript "$dest" "$url")"
+      if [[ "$mode" == "transcript-json" ]]; then
+        json_path="$(write_json_transcript "$dest" "$url")"
+        printf 'Saved timed JSON transcript to %s\n' "$json_path"
+      fi
       printf 'Saved existing subtitles to %s\n' "$dest"
       printf 'Saved exact Markdown transcript to %s\n' "$md_path"
       exit 0
@@ -325,6 +470,10 @@ PY
     fi
 
     md_path="$(write_markdown_transcript "$dest" "$url")"
+    if [[ "$mode" == "transcript-json" ]]; then
+      json_path="$(write_json_transcript "$dest" "$url")"
+      printf 'Saved timed JSON transcript to %s\n' "$json_path"
+    fi
     printf 'Saved exact Markdown transcript to %s\n' "$md_path"
     ;;
   playlist)

@@ -63,6 +63,7 @@ scripts/ytdlp_job.sh video "URL" "DEST_DIR"
 scripts/ytdlp_job.sh audio "URL" "DEST_DIR"
 scripts/ytdlp_job.sh subs "URL" "DEST_DIR"
 scripts/ytdlp_job.sh transcript "URL" "DEST_DIR"
+scripts/ytdlp_job.sh transcript-json "URL" "DEST_DIR"
 scripts/ytdlp_job.sh transcript-md "URL" "DEST_DIR"
 scripts/ytdlp_job.sh playlist "URL" "DEST_DIR"
 ```
@@ -77,6 +78,8 @@ Use `transcript` when the user wants a transcript and wants local transcription 
 4. It writes an exact Markdown transcript file ending in `.transcript.md` from the captions or local transcription output.
 
 Use `transcript-md` when captions or transcription text already exist in the destination folder and you only need to convert them into an exact Markdown transcript.
+
+Use `transcript-json` when a downstream tool needs machine-readable timing. It runs the same captions-first workflow, keeps the exact Markdown artifact, and adds a `.transcript.json` file with a stable `1.0` schema, timed segments, timed words, provenance, and timing confidence. WhisperX word timing is preserved; caption cue timing is converted to estimated word timing and labeled accordingly.
 
 For transcript jobs:
 
