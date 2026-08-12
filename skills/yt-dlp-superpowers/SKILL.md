@@ -74,7 +74,7 @@ Use `transcript` when the user wants a transcript and wants local transcription 
 
 1. It first tries to download English subtitles/auto-subs with `yt-dlp`.
 2. If no subtitle file is saved, it downloads audio.
-3. It then transcribes locally with `whisperx` if available, falling back to `whisper`.
+3. It hands the downloaded audio to the global `transcribe` skill and `gpt-transcribe` for the canonical transcript. Local WhisperX/Whisper is retained as a compatibility fallback and for `transcript-json`, where local word timing is required.
 4. It writes an exact Markdown transcript file ending in `.transcript.md` from the captions or local transcription output.
 
 Use `transcript-md` when captions or transcription text already exist in the destination folder and you only need to convert them into an exact Markdown transcript.
@@ -128,7 +128,7 @@ Prefer the Python package path when it is newer than a Homebrew or system `yt-dl
 - For a new URL, inspect first when format, playlist behavior, or site support is unclear.
 - If a command fails, rerun with `--verbose` and read the site-specific error before changing flags.
 - For YouTube playlists, ask or infer whether the user wants the whole playlist; otherwise add `--no-playlist`.
-- For transcript/subtitle jobs, prefer `scripts/ytdlp_job.sh transcript` so subtitles are tried first, local WhisperX/Whisper is used only if subtitles are unavailable, and an exact Markdown transcript is written.
+- For transcript/subtitle jobs, prefer `scripts/ytdlp_job.sh transcript` so subtitles are tried first, `gpt-transcribe` is used when captions are unavailable, and an exact Markdown transcript is written.
 - When returning results, include the exact saved path to the `.transcript.md` file and note whether subtitles, thumbnails, or metadata were included.
 
 ## Handoff To watch-video

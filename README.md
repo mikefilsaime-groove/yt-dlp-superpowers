@@ -4,7 +4,7 @@ Claude/Codex skills built downstream of the excellent [yt-dlp](https://github.co
 
 `yt-dlp` handles the media extraction layer. This repo adds AI-agent workflows around it:
 
-- caption-first transcript extraction with local WhisperX/Whisper fallback
+- caption-first transcript extraction with GPT Transcribe, plus local WhisperX/Whisper fallback
 - exact Markdown transcript artifacts for downstream research
 - timestamped "watch video" context that pairs screenshots with nearby transcript text
 - perfect-cut handoff for talking-head clips using local WhisperX plus waveform analysis
@@ -12,6 +12,10 @@ Claude/Codex skills built downstream of the excellent [yt-dlp](https://github.co
 - installable Claude/Codex skills for repeatable workflows
 
 This is not an official yt-dlp project and does not replace yt-dlp.
+
+## Upstream Sync Model
+
+This repository is a downstream integration, not a source fork with shared Git history. It tracks the upstream [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases) through the minimum version in `requirements.txt`, while `install.sh` upgrades the local Python package to the newest compatible release. The current tested floor is upstream release `2026.07.04`.
 
 ## What You Get
 
@@ -22,7 +26,7 @@ Adds a predictable helper for:
 - inspecting media URLs
 - downloading video/audio
 - downloading subtitles
-- creating transcripts by trying captions first, then falling back to local WhisperX/Whisper
+- creating transcripts by trying captions first, then using GPT Transcribe with local WhisperX/Whisper as a compatibility fallback
 - handing downloaded media to `watch-video`, `perfect-cuts`, or `re-light`
 
 ### `watch-video` Skill
@@ -206,4 +210,4 @@ Use $re-light on this 7-second clip. Make it look like a warm cinematic office a
 
 This project is built downstream of [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
-All media extraction credit belongs to the yt-dlp project and its contributors. This repo adds Claude/Codex skills and workflow scripts around yt-dlp, ffmpeg, WhisperX, and Whisper.
+All media extraction credit belongs to the yt-dlp project and its contributors. This repo adds Claude/Codex skills and workflow scripts around yt-dlp, ffmpeg, GPT Transcribe, WhisperX, and Whisper.

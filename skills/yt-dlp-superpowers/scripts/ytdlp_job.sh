@@ -22,7 +22,8 @@ Modes:
   subs      Download English subtitles/auto-subs plus metadata.
   transcript
             Download English subtitles/auto-subs; if none are available,
-            download audio and transcribe locally with WhisperX/Whisper.
+            download audio and hand it to the global GPT Transcribe skill,
+            with local WhisperX/Whisper as a compatibility fallback.
             Also write an exact Markdown transcript from the captions or
             local transcription output.
   transcript-json
@@ -398,7 +399,7 @@ case "$mode" in
       exit 0
     fi
 
-    printf 'No subtitles found; downloading audio for local transcription...\n'
+    printf 'No subtitles found; downloading audio for transcription...\n'
     run_ytdlp --no-playlist -x --audio-format mp3 --audio-quality 0 \
       --write-info-json --write-thumbnail \
       -P "$dest" -o "$template" "$url"
@@ -421,6 +422,19 @@ PY
     if [[ -z "${audio_file:-}" ]]; then
       echo "Could not find downloaded audio file for transcription." >&2
       exit 1
+    fi
+
+    if [[ "$mode" == "transcript" ]]; then
+      gpt_transcribe_script="${GPT_TRANSCRIBE_SCRIPT:-$HOME/.claude/skills/transcribe/scripts/transcribe.py}"
+      if [[ -f "$gpt_transcribe_script" ]]; then
+        gpt_output="${audio_file%.*}.transcript.md"
+        python3 "$gpt_transcribe_script" "$audio_file" --output "$gpt_output"
+        printf 'Saved GPT transcript to %s\n' "$gpt_output"
+        exit 0
+      fi
+      printf 'GPT Transcribe skill unavailable; using the local Whisper fallback.\n' >&2
+    else
+      printf 'Timed JSON requested; using local Whisper timing.\n'
     fi
 
     whisperx_bin="${WHISPERX_BIN:-}"
