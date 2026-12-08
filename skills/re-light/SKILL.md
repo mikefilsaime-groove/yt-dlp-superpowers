@@ -1,14 +1,14 @@
 ---
 name: re-light
 description: >-
-  Relight or re-scene a short talking-head / B-roll clip by transferring lighting and environment from an AI-generated reference still onto the video. Use when the user drops a video path and asks to "relight this", "change the lighting", "put me in [a scene/place]", "drop me into [environment]", "re-scene this clip", "make this look cinematic", or invokes /re-light. Two Fal.ai calls: nano-banana-2 relights one frame, Kling O3 Pro pushes that look onto the whole clip with audio preserved. Clips must be 3-10 seconds.
+  Relight or re-scene a short talking-head / B-roll clip by transferring lighting and environment from an AI-generated reference still onto the video. Use when the user drops a video path and asks to "relight this", "change the lighting", "put me in [a scene/place]", "drop me into [environment]", "re-scene this clip", "make this look cinematic", or invokes /re-light. Two Fal.ai calls: Google Nano Banana 3 (google/nano-banana-3/edit) relights one frame, Kling O3 Pro pushes that look onto the whole clip with audio preserved. Clips must be 3-10 seconds.
 ---
 
 # re-light Skill
 
 Replicates the Higgsfield "change the light in any video" workflow on raw Fal.ai — no wrapper. Two model calls with a human approval gate between them:
 
-1. **nano-banana-2/edit** relights / re-scenes a single frame (cheap, ~$0.10). Subject identity stays locked — that's why NB2, not Seedream.
+1. **`google/nano-banana-3/edit` (Google Nano Banana 3)** relights / re-scenes a single frame (~$0.05 at 1K, ~$0.07 at 2K; measured Dec 8, 2026). Subject identity stays locked — that's why Nano Banana 3 is the default instead of Seedream. Supports `1K`, `2K` (default), `4K`, and `8K`, with `limit_generations: true`. Legacy `--image-model` values pointing at retired Nano Banana 2 / 2.1 automatically map to `google/nano-banana-3/edit`, while any other user-specified Fal model ID stays selectable.
 2. **Kling O3 Pro video edit** transfers that exact look onto the whole clip, frame-to-frame, **audio preserved**. ~$0.168/sec.
 
 > **Model note:** O3 Pro is the default — it markedly beats O1 on lip-sync and face stability for the *same* per-second price. O1 stays available via `--model o1` as a faster/cheaper draft.
@@ -73,7 +73,9 @@ python3 ~/.claude/skills/re-light/scripts/relight.py image \
   --frame "<frame_path>" --folder "<folder>" \
   --aspect-ratio "<aspect_ratio from prep>" \
   --prompt "<relight prompt>" \
-  [--reference "<scene reference image path>"]
+  [--reference "<scene reference image path>"] \
+  [--resolution 1K|2K|4K|8K] [--output-format png|jpeg|webp] \
+  [--image-model google/nano-banana-3/edit]
 ```
 
 If the user gave a reference image, pass `--reference`; in the prompt, call the subject frame "the first image" and the reference "the second image."
@@ -99,13 +101,13 @@ python3 ~/.claude/skills/re-light/scripts/relight.py video \
 
 ### Cost (quote before the video step — same for O3 Pro and O1)
 
-Kling is billed on the **padded** length (source + ~0.5s), so a clip costs roughly the next row up:
+Kling is billed on the **padded** length (source + ~0.5s), so a clip costs roughly the next row up. Still costs below reflect `google/nano-banana-3/edit` measured Dec 8, 2026 (~$0.05 at `1K`, ~$0.07 at default `2K`; `4K`/`8K` cost more):
 
-| Clip length | Kling video (padded) | + still | All-in |
+| Clip length | Kling video (padded) | + still (2K / 1K) | All-in |
 |---|---|---|---|
-| 3s | ~$0.59 | ~$0.10 | ~$0.70 |
-| 5s | ~$0.92 | ~$0.10 | ~$1.00 |
-| ~9.5s | ~$1.68 | ~$0.10 | ~$1.80 |
+| 3s | ~$0.59 | ~$0.07 (~$0.05 at 1K) | ~$0.66 |
+| 5s | ~$0.92 | ~$0.07 (~$0.05 at 1K) | ~$0.99 |
+| ~9.5s | ~$1.68 | ~$0.07 (~$0.05 at 1K) | ~$1.75 |
 
 ## Output structure (mirrors media-gen)
 
@@ -113,7 +115,7 @@ Kling is billed on the **padded** length (source + ~0.5s), so a clip costs rough
 ~/Documents/Relight/2026-06-16-relight-jungle/
 ├── relight.md            # prompts, models, params, timestamps
 ├── source-frame (C).png  # extracted reference frame
-├── still-01 (C).png      # nano-banana relit still
+├── still-01 (C).png      # Nano Banana 3 relit still
 └── relit-01 (C).mp4      # final relit clip, audio preserved
 ```
 
@@ -122,7 +124,7 @@ Regenerating within a session increments the index (`still-02 (C).png`, `relit-0
 ## Rules of thumb
 
 - **Approval gate is non-negotiable** — never run the video step without the user seeing and approving the still.
-- **Identity first.** If NB2 drifts the face, re-roll the still; don't push a bad reference to video.
+- **Identity first.** If Nano Banana 3 drifts the face, re-roll the still; don't push a bad reference to video.
 - **Output already matches the source frame-for-frame.** The video step pads → Kling (24fps) → conforms back to exact source fps/frames/length + original audio. Never hand-trim or re-conform the result — that's what was breaking dialogue sync before. If `exact_length_match` is `false`, say so and inspect rather than papering over it.
 - **Don't widen scope to >10s clips.** Reject and tell them to trim. That's the design, not a bug.
 - **Preserve the `(C)` suffix** on output filenames per global filename rule.
@@ -133,7 +135,7 @@ Regenerating within a session increments the index (`still-02 (C).png`, `relit-0
 **What this skill does:**
 - Runs `ffmpeg`/`ffprobe` locally (system, or a pip-bundled `imageio-ffmpeg` it auto-installs) to validate clip duration, extract one reference frame, tail-pad the source before the Kling pass, and conform the result back to the source's exact fps/frame-count/length
 - Auto-installs missing Python deps (`fal-client`, `imageio-ffmpeg`) from PyPI into the active interpreter, retrying with `--user` before giving up
-- Uploads the source frame, the optional reference image, and the source video to Fal.ai, and calls two Fal models (`nano-banana-2/edit`, `kling-video o3/o1 edit`) using `FAL_KEY`
+- Uploads the source frame, the optional reference image, and the source video to Fal.ai, and calls two Fal models (`google/nano-banana-3/edit`, `kling-video o3/o1 edit`) using `FAL_KEY`
 - Downloads the generated still and video (HTTPS-only — non-HTTPS result URLs are refused) into the configured output folder
 - Reads `FAL_KEY` from the environment; on Unix only, recovers it from the user's shell profile if absent; if still missing, reads the fal.ai key from GenMedia's local `~/.genmedia/config.json` without printing it
 - Uses the local GenMedia CLI as an upload fallback (`genmedia upload`) when direct `fal-client` upload fails
