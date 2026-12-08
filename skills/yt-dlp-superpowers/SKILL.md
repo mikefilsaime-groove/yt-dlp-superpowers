@@ -152,7 +152,7 @@ If the user asks to download a video and then clean cut, perfect cut, remove ret
 If the user asks to download a short clip and then relight, re-scene, change lighting, make it cinematic, or place the subject in a new environment:
 
 1. Use this skill to download the source video locally.
-2. If the clip is longer than 10 seconds, ask the user to choose or trim a 3-10 second segment before invoking `re-light`.
+2. If the clip is longer than 45 seconds (or longer than 10 seconds when explicitly using Kling O3 Pro / 30 seconds for Kling 4.0), ask the user to choose or trim a segment within the model's cap before invoking `re-light`.
 3. Hand the downloaded local video path and the requested look/scene prompt to the `re-light` skill.
 4. Respect `re-light`'s still-image approval gate before any paid video generation step.
 

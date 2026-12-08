@@ -33,5 +33,5 @@ Use $yt-dlp-superpowers to download VIDEO_URL into outputs/source, then use $per
 Download a short clip and hand it to Re-light:
 
 ```text
-Use $yt-dlp-superpowers to download VIDEO_URL into outputs/source, then use $re-light on the downloaded 3-10 second local clip with a cinematic studio prompt.
+Use $yt-dlp-superpowers to download VIDEO_URL into outputs/source, then use $re-light on the downloaded local clip (up to 45 seconds) with a cinematic studio prompt.
 ```

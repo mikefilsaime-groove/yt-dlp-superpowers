@@ -1,9 +1,11 @@
-"""re-light skill — relight / re-scene a short clip via Fal.ai. Cross-platform (macOS/Windows/Linux).
+"""re-light skill — relight / re-scene a video clip via Fal.ai. Cross-platform (macOS/Windows/Linux).
 
 Two model calls, orchestrated by Claude with a human approval gate between them:
 
-  1. google/nano-banana-3/edit — relight one frame into the target scene/lighting (~$0.05 at 1K / ~$0.07 at 2K, measured Dec 8, 2026)
-  2. kling-video o3-pro        — push that look onto the whole clip, audio preserved (~$0.168/sec)
+  1. google/nano-banana-3/edit   — relight one frame into the target scene/lighting (~$0.05 at 1K / ~$0.07 at 2K, measured Dec 8, 2026)
+  2. alibaba/happy-wan/edit-video — push that look onto the whole clip up to 45s, audio preserved
+                                    ($0.05/s 480p, $0.10/s 720p, $0.20/s 1080p; input + output billed = 2x clip seconds)
+     (Kling O3 Pro 3-10s and Kling 4.0 V2V Edit 3-30s remain selectable via --video-model)
 
 Self-bootstrapping: missing Python deps (fal-client, and a bundled ffmpeg via imageio-ffmpeg
 when the system has none) are installed automatically on first use — no fuss to the user.
@@ -13,9 +15,9 @@ separate credentials step. GenMedia CLI upload is also available as an upload fa
 
 Subcommands:
   python relight.py setup [--output-dir <path>]
-  python relight.py prep  --video <path> --title <slug> [--frame-time <sec>]
+  python relight.py prep  --video <path> --title <slug> [--frame-time <sec>] [--video-model <id>]
   python relight.py image --frame <path> --prompt "<text>" --folder <dir> [--reference <img>] [--aspect-ratio 16:9] [--resolution 1K|2K|4K|8K] [--output-format png|jpeg|webp] [--image-model <fal-id>]
-  python relight.py video --video <path> --still <path> --prompt "<text>" --folder <dir> [--model o3-pro|o1]
+  python relight.py video --video <path> --still <path> --prompt "<text>" --folder <dir> [--video-model <id>] [--resolution 480p|720p|1080p|4k] [--reference <img>]
 
 Each prints a JSON line on stdout. The script never prompts interactively (Claude asks the user).
 """
@@ -54,11 +56,30 @@ IMAGE_RESOLUTIONS = ("1K", "2K", "4K", "8K")
 DEFAULT_IMAGE_RESOLUTION = "2K"
 IMAGE_OUTPUT_FORMATS = ("png", "jpeg", "webp")
 DEFAULT_IMAGE_OUTPUT_FORMAT = "png"
+VIDEO_MODEL = "alibaba/happy-wan/edit-video"            # DEFAULT — up to 45s, native audio, $0.05/$0.10/$0.20/s (2x input+output)
+KLING_O3_PRO_MODEL = "fal-ai/kling-video/o3/pro/video-to-video/edit"
+KLING_O1_MODEL = "fal-ai/kling-video/o1/video-to-video/edit"
+KLING_V4_MODEL = "kling/v4/video-to-video/edit"
+
 VIDEO_MODELS = {
-    "o3-pro": "fal-ai/kling-video/o3/pro/video-to-video/edit",   # DEFAULT — best lip-sync / least morph
-    "o1":     "fal-ai/kling-video/o1/video-to-video/edit",       # faster/cheaper draft, same per-sec price
+    "happy-wan": VIDEO_MODEL,
+    "happywan": VIDEO_MODEL,
+    "alibaba/happy-wan/edit-video": VIDEO_MODEL,
+    "kling-4": KLING_V4_MODEL,
+    "kling-v4": KLING_V4_MODEL,
+    "kling/v4/video-to-video/edit": KLING_V4_MODEL,
+    "o3-pro": KLING_O3_PRO_MODEL,
+    "kling-o3-pro": KLING_O3_PRO_MODEL,
+    "fal-ai/kling-video/o3/pro/video-to-video/edit": KLING_O3_PRO_MODEL,
+    "o1": KLING_O1_MODEL,
+    "kling-o1": KLING_O1_MODEL,
+    "fal-ai/kling-video/o1/video-to-video/edit": KLING_O1_MODEL,
 }
-DEFAULT_VIDEO_MODEL = "o3-pro"
+DEFAULT_VIDEO_MODEL = VIDEO_MODEL
+HAPPYWAN_RESOLUTIONS = ("480p", "720p", "1080p")
+KLING_V4_RESOLUTIONS = ("720p", "1080p", "4k")
+VIDEO_RESOLUTIONS = ("480p", "720p", "1080p", "4k")
+DEFAULT_VIDEO_RESOLUTION = "1080p"
 
 
 def resolve_image_model(requested: str | None) -> str:
@@ -73,17 +94,64 @@ def resolve_image_model(requested: str | None) -> str:
             log(f"mapped image model '{cleaned}' -> '{mapped}' (Nano Banana 2/2.1 retired)")
         return mapped
     return cleaned
-MIN_DURATION = 3.0
-MAX_DURATION = 10.0   # Kling edit hard cap — clips outside this are rejected
 
-# Kling always returns 24fps and quantizes the clip to a whole number of frames in its
-# processing window — dropping the final partial window (~0.1-0.2s). For talking-head
-# dialogue that lost tail breaks lip-sync, so the video step tail-pads BEFORE the Kling
-# pass and then conforms back to the source's EXACT fps + frame count + length afterward.
+
+def resolve_video_model(requested: str | None) -> str:
+    """Resolve the requested video model alias or Fal endpoint ID. Defaults to HappyWan Edit Video."""
+    if not requested or not requested.strip():
+        return VIDEO_MODEL
+    cleaned = requested.strip()
+    mapped = VIDEO_MODELS.get(cleaned.lower())
+    if mapped:
+        return mapped
+    if "/" in cleaned:
+        return cleaned
+    sys.stderr.write(
+        f"ERROR: unknown video model '{requested}'. "
+        f"Use '{VIDEO_MODEL}' (default), '{KLING_V4_MODEL}', '{KLING_O3_PRO_MODEL}', "
+        f"or aliases happy-wan / kling-4 / o3-pro / o1.\n"
+    )
+    sys.exit(4)
+
+
+def is_happywan_model(fal_id: str) -> bool:
+    return fal_id.lower().startswith("alibaba/happy-wan/")
+
+
+def is_kling_v4_model(fal_id: str) -> bool:
+    return fal_id.lower().startswith("kling/v4/")
+
+
+def is_kling_o_model(fal_id: str) -> bool:
+    return fal_id.lower().startswith("fal-ai/kling-video/")
+
+
+def is_kling_model(fal_id: str) -> bool:
+    return is_kling_v4_model(fal_id) or is_kling_o_model(fal_id)
+
+
+def video_duration_bounds(fal_id: str) -> tuple[float, float, str]:
+    """Return (min_seconds, max_seconds, display_label) for the chosen video edit model."""
+    if is_happywan_model(fal_id):
+        return 1.0, 45.0, "HappyWan Edit Video"
+    if is_kling_v4_model(fal_id):
+        return 3.0, 30.0, "Kling 4.0 V2V Edit"
+    if is_kling_o_model(fal_id):
+        return 3.0, 10.0, "Kling O3/O1 Edit"
+    return 1.0, 45.0, fal_id
+
+
+MIN_DURATION = 1.0
+MAX_DURATION = 45.0   # HappyWan Edit Video ceiling (Kling O3/O1 enforces 3-10s; Kling 4.0 enforces 3-30s)
+
+# Kling returns 24fps and quantizes the clip to a whole number of frames in its processing
+# window — dropping the final partial window (~0.1-0.2s). For Kling passes, the video step
+# tail-pads BEFORE the pass and conforms back to the source's EXACT fps + frame count + length
+# afterward. HappyWan follows source duration directly (and bills input + output = 2x), so
+# HappyWan defaults to 0s pad while still conforming fps/frame count and remuxing original audio.
 KLING_FPS = 24            # Kling's native output frame rate (every edit comes back at 24fps)
-KLING_MAX_INPUT = 10.0    # Kling edit input-duration cap (seconds)
-TAIL_PAD_SECONDS = 0.5    # freeze-pad appended before Kling so its tail-trim eats padding,
-                          # not real frames; the pad is removed again during the conform
+KLING_MAX_INPUT = 10.0    # Kling O3/O1 edit input-duration cap (seconds)
+TAIL_PAD_SECONDS = 0.5    # default freeze-pad for Kling passes (0.0 for HappyWan unless overridden)
 
 # Identity/geometry lock — ALWAYS applied (even with --no-cinematic). This is a VIDEO relight, so the
 # still must stay pixel-aligned with the source frame or the Kling transfer breaks. Only light + bg change.
@@ -120,12 +188,23 @@ CINEMATIC_IMAGE = (
     "haze and light wrap so the subject is genuinely lit by the scene. Photorealistic, high production "
     "value, flattering, evocative and beautiful."
 )
-CINEMATIC_VIDEO = (
+HAPPYWAN_TRANSFER_ANCHOR = (
+    "Match the lighting, color grade, and environment of Image 1 onto Video 1 while keeping the "
+    "speaker's face, identity, expression, lip movement, body motion, and voice intact."
+)
+CINEMATIC_VIDEO_HAPPYWAN = (
+    "Carry the full cinematic look of Image 1 across every frame of Video 1 — its color grade, contrast, "
+    "directional lighting, lens character, shallow depth of field and atmosphere. Filmic, high production "
+    "value, photorealistic, stable and consistent. Keep the subject's skin warm, healthy and their real age "
+    "— no added wrinkles, texture or grey/sickly tones."
+)
+CINEMATIC_VIDEO_KLING = (
     "Carry the full cinematic look of @Image1 across every frame — its color grade, contrast, directional "
     "lighting, lens character, shallow depth of field and atmosphere. Filmic, high production value, "
     "photorealistic, stable and consistent. Keep the subject's skin warm, healthy and his real age — no "
     "added wrinkles, texture or grey/sickly tones."
 )
+CINEMATIC_VIDEO = CINEMATIC_VIDEO_HAPPYWAN
 
 # Ambient background motion — baked into the video pass so the relit scene feels alive, not a static
 # matte. The model animates ONLY environmental/atmospheric elements; the subject stays locked to the
@@ -140,10 +219,94 @@ AMBIENT_MOTION = (
 )
 
 
-def cinematic_suffix(kind: str, on: bool) -> str:
+def cinematic_suffix(kind: str, on: bool, fal_id: str | None = None) -> str:
     if not on:
         return ""
-    return "\n\n" + (CINEMATIC_IMAGE if kind == "image" else CINEMATIC_VIDEO)
+    if kind == "image":
+        return "\n\n" + CINEMATIC_IMAGE
+    if fal_id and is_kling_model(fal_id):
+        return "\n\n" + CINEMATIC_VIDEO_KLING
+    return "\n\n" + CINEMATIC_VIDEO_HAPPYWAN
+
+
+def format_video_prompt(prompt: str, fal_id: str, *, cinematic: bool = True, motion: bool = True) -> str:
+    """Adapt reference tokens and quality suffixes for HappyWan (`Video 1` / `Image 1`) or Kling (`@Video1` / `@Image1`)."""
+    text = prompt.strip()
+    if is_happywan_model(fal_id):
+        text = re.sub(r"@Video(\d+)\b", r"Video \1", text)
+        text = re.sub(r"@Image(\d+)\b", r"Image \1", text)
+        if not re.search(r"\bVideo\s+1\b", text, re.I) or not re.search(r"\bImage\s+1\b", text, re.I):
+            text = f"{HAPPYWAN_TRANSFER_ANCHOR} {text}" if text else HAPPYWAN_TRANSFER_ANCHOR
+    elif is_kling_model(fal_id):
+        text = re.sub(r"(?<!@)\bVideo\s+(\d+)\b", r"@Video\1", text)
+        text = re.sub(r"(?<!@)\bImage\s+(\d+)\b", r"@Image\1", text)
+    if cinematic:
+        text += cinematic_suffix("video", True, fal_id)
+    if motion:
+        text += "\n\n" + AMBIENT_MOTION
+    return text
+
+
+def resolve_video_resolution(fal_id: str, requested: str | None) -> str | None:
+    """Validate and return the output resolution parameter for models that accept one."""
+    res = (requested or DEFAULT_VIDEO_RESOLUTION).strip().lower()
+    if is_happywan_model(fal_id):
+        if res not in HAPPYWAN_RESOLUTIONS:
+            sys.stderr.write(
+                f"ERROR: resolution '{requested}' is not supported by {fal_id}. "
+                f"Choose one of: {', '.join(HAPPYWAN_RESOLUTIONS)}.\n"
+            )
+            sys.exit(4)
+        return res
+    if is_kling_v4_model(fal_id):
+        if res not in KLING_V4_RESOLUTIONS:
+            sys.stderr.write(
+                f"ERROR: resolution '{requested}' is not supported by {fal_id}. "
+                f"Choose one of: {', '.join(KLING_V4_RESOLUTIONS)}.\n"
+            )
+            sys.exit(4)
+        return res
+    return None
+
+
+def build_video_payload(
+    fal_id: str,
+    *,
+    video_url: str,
+    still_url: str,
+    prompt: str,
+    extra_reference_urls: list[str] | None = None,
+    resolution: str | None = DEFAULT_VIDEO_RESOLUTION,
+    cinematic: bool = True,
+    motion: bool = True,
+) -> dict:
+    """Build the model-specific Fal.ai request payload for HappyWan Edit Video or Kling V2V Edit."""
+    ref_urls = [still_url, *(extra_reference_urls or [])]
+    formatted_prompt = format_video_prompt(prompt, fal_id, cinematic=cinematic, motion=motion)
+    if is_happywan_model(fal_id):
+        resolved_res = resolve_video_resolution(fal_id, resolution)
+        return {
+            "video_url": video_url,
+            "prompt": formatted_prompt,
+            "reference_image_urls": ref_urls,
+            "resolution": resolved_res,
+            "audio": True,
+        }
+    if is_kling_v4_model(fal_id):
+        resolved_res = resolve_video_resolution(fal_id, resolution)
+        return {
+            "video_url": video_url,
+            "prompt": formatted_prompt,
+            "image_urls": ref_urls,
+            "resolution": resolved_res,
+            "keep_audio": True,
+        }
+    return {
+        "video_url": video_url,
+        "prompt": formatted_prompt,
+        "image_urls": ref_urls,
+        "keep_audio": True,
+    }
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_ROOT / "config.json"
@@ -572,20 +735,29 @@ def _sharpness(path: Path, pil) -> float | None:
 
 # ── prep: validate duration, then auto-pick the SHARPEST frame (no blur, not random) ──
 
+def validate_clip_duration(dur: float, fal_id: str) -> None:
+    min_dur, max_dur, label = video_duration_bounds(fal_id)
+    if dur < min_dur - 0.05:
+        sys.stderr.write(f"ERROR: clip is {dur:.1f}s — too short. {label} needs ≥{min_dur:.0f}s.\n")
+        sys.exit(6)
+    if dur > max_dur + 0.05:
+        sys.stderr.write(
+            f"ERROR: clip is {dur:.1f}s — too long. {label} caps at {max_dur:.0f}s. "
+            f"Trim to a ≤{max_dur:.0f}s segment first, then re-run.\n"
+        )
+        sys.exit(6)
+
+
 def cmd_prep(args) -> None:
     video = expand(args.video)
     if not video.is_file():
         sys.stderr.write(f"ERROR: video not found: {video}\n"); sys.exit(5)
+    video_model = resolve_video_model(getattr(args, "video_model", None))
     ffmpeg, ffprobe = ensure_ffmpeg()
 
     dur, w, h = media_info(video, ffmpeg, ffprobe)
-    if dur < MIN_DURATION - 0.05:
-        sys.stderr.write(f"ERROR: clip is {dur:.1f}s — too short. Kling edit needs ≥{MIN_DURATION:.0f}s.\n")
-        sys.exit(6)
-    if dur > MAX_DURATION + 0.05:
-        sys.stderr.write(f"ERROR: clip is {dur:.1f}s — too long. Kling edit caps at {MAX_DURATION:.0f}s. "
-                         f"Trim to a ≤{MAX_DURATION:.0f}s segment first, then re-run.\n")
-        sys.exit(6)
+    validate_clip_duration(dur, video_model)
+    _, max_dur, _ = video_duration_bounds(video_model)
 
     folder = resolve_output_dir() / f"{time.strftime('%Y-%m-%d')}-{slugify(args.title)}"
     folder.mkdir(parents=True, exist_ok=True)
@@ -599,7 +771,8 @@ def cmd_prep(args) -> None:
         print(json.dumps({"folder": str(folder), "frame_path": str(frame_path),
                           "duration": round(dur, 2), "width": w, "height": h,
                           "aspect_ratio": pick_aspect(w, h), "frame_time": round(t, 2),
-                          "sharpness": None, "candidates": []}))
+                          "sharpness": None, "candidates": [],
+                          "video_model": video_model, "max_duration": max_dur}))
         return
 
     # Auto: sample several frames across the middle of the clip, score each for sharpness,
@@ -632,7 +805,8 @@ def cmd_prep(args) -> None:
     print(json.dumps({"folder": str(folder), "frame_path": str(frame_path),
                       "duration": round(dur, 2), "width": w, "height": h,
                       "aspect_ratio": pick_aspect(w, h), "frame_time": best["time"],
-                      "sharpness": best["sharpness"], "candidates": ranked[:4]}))
+                      "sharpness": best["sharpness"], "candidates": ranked[:4],
+                      "video_model": video_model, "max_duration": max_dur}))
 
 
 # ── image: relight the still via google/nano-banana-3/edit ─────────────────
@@ -687,16 +861,23 @@ def cmd_image(args) -> None:
                       "resolution": resolution, "output_format": output_format, "fal_url": url}))
 
 
-# ── video: push the look onto the clip via Kling O3-Pro/O1 edit ────────────
+# ── video: push the look onto the clip via HappyWan Edit Video (or Kling V2V) ──
 
 def cmd_video(args) -> None:
-    fal_id = VIDEO_MODELS.get(args.model)
-    if not fal_id:
-        sys.stderr.write(f"ERROR: unknown model '{args.model}'. Options: {list(VIDEO_MODELS)}\n"); sys.exit(4)
+    requested_model = getattr(args, "video_model", None) or getattr(args, "model", None) or VIDEO_MODEL
+    fal_id = resolve_video_model(requested_model)
+    resolved_resolution = resolve_video_resolution(fal_id, getattr(args, "resolution", DEFAULT_VIDEO_RESOLUTION))
     video, still = expand(args.video), expand(args.still)
     for label, p in (("video", video), ("still", still)):
         if not p.is_file():
             sys.stderr.write(f"ERROR: {label} not found: {p}\n"); sys.exit(5)
+    extra_refs: list[Path] = []
+    for raw_ref in (getattr(args, "reference", None) or []):
+        ref_path = expand(raw_ref)
+        if not ref_path.is_file():
+            sys.stderr.write(f"ERROR: reference image not found: {ref_path}\n"); sys.exit(5)
+        extra_refs.append(ref_path)
+
     folder = expand(args.folder); folder.mkdir(parents=True, exist_ok=True)
     ffmpeg, ffprobe = ensure_ffmpeg()
     fal_client = ensure_package("fal-client", "fal_client")
@@ -705,53 +886,66 @@ def cmd_video(args) -> None:
     # Probe the source's EXACT timing. This is talking-head dialogue, so the final clip must match
     # the input frame-for-frame (fps + frame count + length) or the audio drifts out of sync.
     src = probe_exact(video, ffmpeg, ffprobe)
+    validate_clip_duration(src["duration"], fal_id)
+    _, max_input, model_label = video_duration_bounds(fal_id)
     have_exact = src["nb_frames"] > 0
     if have_exact:
         log(f"source: {src['nb_frames']} frames @ {src['fps_str']} = {src['duration']:.4f}s "
             f"({src['width']}x{src['height']})")
     else:
-        log("WARNING: could not read an exact source frame count — keeping Kling's raw output "
+        log(f"WARNING: could not read an exact source frame count — keeping {model_label}'s raw output "
             "(length may not match the source exactly).")
 
-    # Tail-pad the source so Kling's 24fps quantization trims the padding, never real frames.
-    pad = min(args.pad_seconds, max(0.0, KLING_MAX_INPUT - src["duration"])) if have_exact else 0.0
-    kling_input, padded = video, folder / "_kling-input.mp4"
+    # Kling models return 24fps and trim the final partial window, so default to 0.5s freeze-pad.
+    # HappyWan follows source length directly (and bills input+output = 2x), so default to 0.0s pad.
+    requested_pad = args.pad_seconds
+    if requested_pad is None:
+        requested_pad = TAIL_PAD_SECONDS if is_kling_model(fal_id) else 0.0
+    pad = min(max(0.0, requested_pad), max(0.0, max_input - src["duration"])) if have_exact else 0.0
+    upload_input, padded = video, folder / "_video-input.mp4"
     if pad >= 0.05:
-        if pad < args.pad_seconds - 0.01:
-            log(f"clip is {src['duration']:.2f}s (near Kling's {KLING_MAX_INPUT:.0f}s cap) — "
+        if pad < requested_pad - 0.01:
+            log(f"clip is {src['duration']:.2f}s (near {model_label}'s {max_input:.0f}s cap) — "
                 f"padding trimmed to {pad:.2f}s; keep clips <= "
-                f"{KLING_MAX_INPUT - args.pad_seconds:.1f}s for full tail safety.")
-        log(f"tail-padding source by {pad:.2f}s of freeze before the Kling pass…")
-        kling_input = pad_for_kling(ffmpeg, video, src["fps_str"], pad, padded)
-    elif have_exact:
+                f"{max_input - requested_pad:.1f}s for full tail safety.")
+        log(f"tail-padding source by {pad:.2f}s of freeze before the {model_label} pass…")
+        upload_input = pad_for_kling(ffmpeg, video, src["fps_str"], pad, padded)
+    elif have_exact and requested_pad >= 0.05:
         log(f"WARNING: clip is {src['duration']:.2f}s — no room to pad under the "
-            f"{KLING_MAX_INPUT:.0f}s cap, so Kling may trim the tail. Trim to <= "
-            f"{KLING_MAX_INPUT - args.pad_seconds:.1f}s for a guaranteed exact length.")
+            f"{max_input:.0f}s cap, so {model_label} may trim the tail. Trim to <= "
+            f"{max_input - requested_pad:.1f}s for a guaranteed exact length.")
 
     log("uploading source video…")
-    video_url = upload_file(fal_client, kling_input)
+    video_url = upload_file(fal_client, upload_input)
     log("uploading reference still…")
-    image_url = upload_file(fal_client, still)
+    still_url = upload_file(fal_client, still)
+    extra_ref_urls = []
+    for ref_path in extra_refs:
+        log(f"uploading extra reference image ({ref_path.name})…")
+        extra_ref_urls.append(upload_file(fal_client, ref_path))
 
-    prompt = args.prompt.rstrip()
-    if getattr(args, "cinematic", True):
-        prompt += "\n\n" + CINEMATIC_VIDEO
-    if getattr(args, "motion", True):
-        prompt += "\n\n" + AMBIENT_MOTION
-    call_args = {"video_url": video_url, "prompt": prompt,
-                 "image_urls": [image_url], "keep_audio": True}  # audio always kept — Vic's rule
-    log(f"running {fal_id} (1-3 min)…")
+    call_args = build_video_payload(
+        fal_id,
+        video_url=video_url,
+        still_url=still_url,
+        prompt=args.prompt,
+        extra_reference_urls=extra_ref_urls,
+        resolution=resolved_resolution,
+        cinematic=getattr(args, "cinematic", True),
+        motion=getattr(args, "motion", True),
+    )
+    log(f"running {fal_id}" + (f" ({resolved_resolution})" if resolved_resolution else "") + "…")
     result = fal_client.subscribe(fal_id, arguments=call_args, with_logs=False)
     url = result["video"]["url"]
 
     idx = next_index(folder, "relit", "mp4")
     out_path = folder / f"relit-{idx:02d} (C).mp4"
-    raw = folder / "_kling-raw.mp4"
+    raw = folder / "_video-raw.mp4"
     safe_download(url, raw)
 
     exact = False
     if have_exact:
-        log(f"conforming {KLING_FPS}fps Kling output back to {src['fps_str']} / "
+        log(f"conforming {model_label} output back to {src['fps_str']} / "
             f"{src['nb_frames']} frames and remuxing original audio…")
         conform_exact(ffmpeg, raw, video, src, out_path)
         chk = probe_exact(out_path, ffmpeg, ffprobe)
@@ -765,17 +959,20 @@ def cmd_video(args) -> None:
             except OSError:
                 pass
     else:
-        raw.replace(out_path)               # no reliable frame count → ship Kling's raw output
+        raw.replace(out_path)               # no reliable frame count → ship raw output
         chk = probe_exact(out_path, ffmpeg, ffprobe)
 
+    res_note = f"  |  **Resolution:** `{resolved_resolution}`" if resolved_resolution else ""
     write_meta(folder, folder.name,
-               f"\n## Video relight ({fal_id})\n- **File:** `{out_path.name}`\n- **keep_audio:** true\n"
+               f"\n## Video relight ({fal_id})\n- **File:** `{out_path.name}`{res_note}\n"
+               f"- **Audio preserved:** true (original source audio remuxed)\n"
                f"- **Source:** {src['nb_frames']} frames @ {src['fps_str']} ({src['duration']:.4f}s)\n"
-               f"- **Tail pad:** {pad:.2f}s  |  **Kling fps:** {KLING_FPS}  |  "
+               f"- **Tail pad:** {pad:.2f}s  |  "
                f"**Exact-length match:** {'yes' if exact else 'see warning'}\n"
                f"\n### Prompt\n\n{args.prompt}\n")
     print(json.dumps({"video_path": str(out_path), "folder": str(folder), "model": fal_id,
-                      "fal_url": url, "src_fps": src["fps_str"], "frames": chk["nb_frames"],
+                      "resolution": resolved_resolution, "fal_url": url,
+                      "src_fps": src["fps_str"], "frames": chk["nb_frames"],
                       "target_frames": src["nb_frames"], "duration": round(chk["duration"], 4),
                       "exact_length_match": exact}))
 
@@ -796,6 +993,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Pin an exact timestamp (skips auto blur-aware selection)")
     pp.add_argument("--candidates", type=int, default=8,
                     help="How many frames to sample and score for sharpness (default 8)")
+    pp.add_argument("--video-model", "--model", dest="video_model", default=VIDEO_MODEL,
+                    help=f"Target video edit model for duration validation (default {VIDEO_MODEL}, up to 45s; "
+                         f"Kling 4.0 caps at 30s; Kling O3/O1 caps at 3-10s)")
     pp.set_defaults(func=cmd_prep)
 
     pi = sub.add_parser("image", help="Relight the still via google/nano-banana-3/edit")
@@ -815,19 +1015,26 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Skip the baked-in cinematic look layer")
     pi.set_defaults(func=cmd_image, cinematic=True)
 
-    pv = sub.add_parser("video", help="Push the look onto the clip via Kling edit")
+    pv = sub.add_parser("video", help="Push the look onto the clip via HappyWan Edit Video (or Kling V2V)")
     pv.add_argument("--video", required=True)
     pv.add_argument("--still", required=True)
     pv.add_argument("--prompt", required=True)
     pv.add_argument("--folder", required=True)
-    pv.add_argument("--model", default=DEFAULT_VIDEO_MODEL, choices=list(VIDEO_MODELS))
+    pv.add_argument("--video-model", "--model", dest="video_model", default=VIDEO_MODEL,
+                    help=f"Fal video-edit endpoint or alias (default {VIDEO_MODEL}; also supports "
+                         f"{KLING_V4_MODEL} / kling-4, {KLING_O3_PRO_MODEL} / o3-pro, {KLING_O1_MODEL} / o1)")
+    pv.add_argument("--resolution", default=DEFAULT_VIDEO_RESOLUTION, choices=list(VIDEO_RESOLUTIONS),
+                    help=f"Output video resolution (default {DEFAULT_VIDEO_RESOLUTION}; HappyWan: 480p/720p/1080p; "
+                         f"Kling 4.0: 720p/1080p/4k)")
+    pv.add_argument("--reference", action="append", default=None,
+                    help="Optional extra reference image (repeatable; appended after the relit still)")
     pv.add_argument("--no-cinematic", dest="cinematic", action="store_false",
                     help="Skip the baked-in cinematic look layer")
     pv.add_argument("--no-motion", dest="motion", action="store_false",
                     help="Keep the background static (no ambient motion)")
-    pv.add_argument("--pad-seconds", dest="pad_seconds", type=float, default=TAIL_PAD_SECONDS,
-                    help=f"Freeze-pad added before Kling so its tail-trim never eats real frames "
-                         f"(default {TAIL_PAD_SECONDS}s; conformed back off afterward)")
+    pv.add_argument("--pad-seconds", dest="pad_seconds", type=float, default=None,
+                    help=f"Optional freeze-pad before video edit (default 0s for HappyWan, {TAIL_PAD_SECONDS}s for Kling; "
+                         "conformed back off afterward)")
     pv.set_defaults(func=cmd_video, cinematic=True, motion=True)
 
     return p
