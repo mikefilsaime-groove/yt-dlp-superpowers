@@ -64,12 +64,12 @@ No API keys are required for the default bundle. `perfect-cuts` uses local `ffmp
 
 ### `re-light` Skill
 
-Relights or re-scenes a 3-10 second talking-head / B-roll clip:
+Relights or re-scenes a talking-head / B-roll clip up to **45 seconds**:
 
 - extracts a sharp source frame
 - generates a relit reference still with Fal.ai (`google/nano-banana-3/edit` by default, ~$0.05 at 1K / ~$0.07 at 2K; measured Dec 8, 2026)
 - waits for user approval before spending on the video pass
-- transfers the approved look to the clip while preserving audio and source timing
+- transfers the approved look to the clip with Fal.ai (`alibaba/happy-wan/edit-video` by default, up to 45s, `480p`/`720p`/`1080p`, `$0.05`/`$0.10`/`$0.20` per billed second with `2×` input+output billing; Kling 4.0 V2V Edit 3-30s and Kling O3 Pro 3-10s remain selectable via `--video-model`) while preserving original source audio and exact frame timing
 
 `re-light` requires Fal.ai credentials. It can use `FAL_KEY` directly, or it can read the existing GenMedia config at `~/.genmedia/config.json` without printing secrets. The local GenMedia CLI is also used as an upload fallback when available.
 
