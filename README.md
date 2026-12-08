@@ -67,7 +67,7 @@ No API keys are required for the default bundle. `perfect-cuts` uses local `ffmp
 Relights or re-scenes a 3-10 second talking-head / B-roll clip:
 
 - extracts a sharp source frame
-- generates a relit reference still with Fal.ai
+- generates a relit reference still with Fal.ai (`google/nano-banana-3/edit` by default, ~$0.05 at 1K / ~$0.07 at 2K; measured Dec 8, 2026)
 - waits for user approval before spending on the video pass
 - transfers the approved look to the clip while preserving audio and source timing
 

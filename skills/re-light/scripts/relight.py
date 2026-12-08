@@ -2,8 +2,8 @@
 
 Two model calls, orchestrated by Claude with a human approval gate between them:
 
-  1. nano-banana-2/edit  — relight one frame into the target scene/lighting (cheap, ~$0.10)
-  2. kling-video o3-pro   — push that look onto the whole clip, audio preserved (~$0.168/sec)
+  1. google/nano-banana-3/edit — relight one frame into the target scene/lighting (~$0.05 at 1K / ~$0.07 at 2K, measured Dec 8, 2026)
+  2. kling-video o3-pro        — push that look onto the whole clip, audio preserved (~$0.168/sec)
 
 Self-bootstrapping: missing Python deps (fal-client, and a bundled ffmpeg via imageio-ffmpeg
 when the system has none) are installed automatically on first use — no fuss to the user.
@@ -14,7 +14,7 @@ separate credentials step. GenMedia CLI upload is also available as an upload fa
 Subcommands:
   python relight.py setup [--output-dir <path>]
   python relight.py prep  --video <path> --title <slug> [--frame-time <sec>]
-  python relight.py image --frame <path> --prompt "<text>" --folder <dir> [--reference <img>] [--aspect-ratio 16:9]
+  python relight.py image --frame <path> --prompt "<text>" --folder <dir> [--reference <img>] [--aspect-ratio 16:9] [--resolution 1K|2K|4K|8K] [--output-format png|jpeg|webp] [--image-model <fal-id>]
   python relight.py video --video <path> --still <path> --prompt "<text>" --folder <dir> [--model o3-pro|o1]
 
 Each prints a JSON line on stdout. The script never prompts interactively (Claude asks the user).
@@ -33,12 +33,46 @@ import urllib.request
 from pathlib import Path
 
 # ── Model registry (self-contained — these edit endpoints are not in media-gen's models.json) ──
-IMAGE_MODEL = "fal-ai/nano-banana-2/edit"               # subject-consistent relight of the still
+IMAGE_MODEL = "google/nano-banana-3/edit"               # subject-consistent relight of the still
+LEGACY_IMAGE_MODELS = {
+    "fal-ai/nano-banana-2": IMAGE_MODEL,
+    "fal-ai/nano-banana-2/edit": IMAGE_MODEL,
+    "google/nano-banana-2": IMAGE_MODEL,
+    "google/nano-banana-2/edit": IMAGE_MODEL,
+    "google/nano-banana-2.1": IMAGE_MODEL,
+    "google/nano-banana-2.1/edit": IMAGE_MODEL,
+    "nano-banana-2": IMAGE_MODEL,
+    "nano-banana-2/edit": IMAGE_MODEL,
+    "nano-banana-2.1": IMAGE_MODEL,
+    "nano-banana-2.1/edit": IMAGE_MODEL,
+    "google/nano-banana-3": IMAGE_MODEL,
+    "google/nano-banana-3/edit": IMAGE_MODEL,
+    "nano-banana-3": IMAGE_MODEL,
+    "nano-banana-3/edit": IMAGE_MODEL,
+}
+IMAGE_RESOLUTIONS = ("1K", "2K", "4K", "8K")
+DEFAULT_IMAGE_RESOLUTION = "2K"
+IMAGE_OUTPUT_FORMATS = ("png", "jpeg", "webp")
+DEFAULT_IMAGE_OUTPUT_FORMAT = "png"
 VIDEO_MODELS = {
     "o3-pro": "fal-ai/kling-video/o3/pro/video-to-video/edit",   # DEFAULT — best lip-sync / least morph
     "o1":     "fal-ai/kling-video/o1/video-to-video/edit",       # faster/cheaper draft, same per-sec price
 }
 DEFAULT_VIDEO_MODEL = "o3-pro"
+
+
+def resolve_image_model(requested: str | None) -> str:
+    """Resolve the requested image model, transparently mapping retired Nano Banana 2/2.1 IDs
+    to google/nano-banana-3/edit while allowing any other user-specified Fal model ID."""
+    if not requested or not requested.strip():
+        return IMAGE_MODEL
+    cleaned = requested.strip()
+    mapped = LEGACY_IMAGE_MODELS.get(cleaned.lower())
+    if mapped:
+        if cleaned != mapped:
+            log(f"mapped image model '{cleaned}' -> '{mapped}' (Nano Banana 2/2.1 retired)")
+        return mapped
+    return cleaned
 MIN_DURATION = 3.0
 MAX_DURATION = 10.0   # Kling edit hard cap — clips outside this are rejected
 
@@ -117,7 +151,6 @@ DEFAULT_OUTPUT_DIR = "~/Documents/Relight"
 GENMEDIA_CONFIG_PATH = Path(os.environ.get("GENMEDIA_CONFIG", "~/.genmedia/config.json")).expanduser()
 GENMEDIA_CLI_CANDIDATES = (
     os.environ.get("GENMEDIA_CLI"),
-    "/Users/mikefilsaime/.local/bin/genmedia",
     "~/.local/bin/genmedia",
     "~/.genmedia/bin/genmedia",
     shutil.which("genmedia"),
@@ -489,6 +522,7 @@ def cmd_setup(args) -> None:
         "fal_key": "found" if key_found else "MISSING — set FAL_KEY or run genmedia setup",
         "fal_key_source": key_source if key_found else "MISSING",
         "genmedia_cli": genmedia_cli_path() or "not found",
+        "default_image_model": IMAGE_MODEL,
         "default_video_model": DEFAULT_VIDEO_MODEL,
     }))
 
@@ -601,7 +635,7 @@ def cmd_prep(args) -> None:
                       "sharpness": best["sharpness"], "candidates": ranked[:4]}))
 
 
-# ── image: relight the still via nano-banana-2 ─────────────────────────────
+# ── image: relight the still via google/nano-banana-3/edit ─────────────────
 
 def cmd_image(args) -> None:
     frame = expand(args.frame)
@@ -610,6 +644,10 @@ def cmd_image(args) -> None:
     folder = expand(args.folder); folder.mkdir(parents=True, exist_ok=True)
     fal_client = ensure_package("fal-client", "fal_client")
     get_fal_key(required=True)
+
+    image_model = resolve_image_model(getattr(args, "image_model", None))
+    resolution = getattr(args, "resolution", DEFAULT_IMAGE_RESOLUTION) or DEFAULT_IMAGE_RESOLUTION
+    output_format = getattr(args, "output_format", DEFAULT_IMAGE_OUTPUT_FORMAT) or DEFAULT_IMAGE_OUTPUT_FORMAT
 
     log("uploading source frame…")
     image_urls = [upload_file(fal_client, frame)]
@@ -623,19 +661,30 @@ def cmd_image(args) -> None:
     cine = getattr(args, "cinematic", True)
     prompt = (IDENTITY_LOCK + "\n\n" + SKIN_FIDELITY + "\n\n"
               + args.prompt.rstrip() + cinematic_suffix("image", cine))
-    call_args = {"prompt": prompt, "image_urls": image_urls,
-                 "aspect_ratio": args.aspect_ratio or "16:9", "resolution": "2K", "num_images": 1}
-    log(f"relighting still with {IMAGE_MODEL}" + (" (cinematic)" if cine else "") + "…")
-    result = fal_client.subscribe(IMAGE_MODEL, arguments=call_args, with_logs=False)
+    call_args = {
+        "prompt": prompt,
+        "image_urls": image_urls,
+        "aspect_ratio": args.aspect_ratio or "16:9",
+        "resolution": resolution,
+        "num_images": 1,
+        "output_format": output_format,
+    }
+    if image_model.startswith("google/nano-banana-3"):
+        call_args["limit_generations"] = True
+    log(f"relighting still with {image_model}" + (" (cinematic)" if cine else "") + "…")
+    result = fal_client.subscribe(image_model, arguments=call_args, with_logs=False)
     url = result["images"][0]["url"]
 
-    idx = next_index(folder, "still", "png")
-    still_path = folder / f"still-{idx:02d} (C).png"
+    ext = "jpg" if output_format == "jpeg" else output_format
+    idx = next_index(folder, "still", ext)
+    still_path = folder / f"still-{idx:02d} (C).{ext}"
     safe_download(url, still_path)
     write_meta(folder, folder.name,
-               f"\n## Still relight ({IMAGE_MODEL})\n- **File:** `{still_path.name}`\n"
+               f"\n## Still relight ({image_model})\n- **File:** `{still_path.name}`\n"
+               f"- **Resolution:** `{resolution}`  |  **Format:** `{output_format}`\n"
                f"- **Reference image:** {'yes' if args.reference else 'no'}\n\n### Prompt\n\n{args.prompt}\n")
-    print(json.dumps({"still_path": str(still_path), "folder": str(folder), "fal_url": url}))
+    print(json.dumps({"still_path": str(still_path), "folder": str(folder), "model": image_model,
+                      "resolution": resolution, "output_format": output_format, "fal_url": url}))
 
 
 # ── video: push the look onto the clip via Kling O3-Pro/O1 edit ────────────
@@ -749,12 +798,19 @@ def build_parser() -> argparse.ArgumentParser:
                     help="How many frames to sample and score for sharpness (default 8)")
     pp.set_defaults(func=cmd_prep)
 
-    pi = sub.add_parser("image", help="Relight the still via nano-banana-2")
+    pi = sub.add_parser("image", help="Relight the still via google/nano-banana-3/edit")
     pi.add_argument("--frame", required=True)
     pi.add_argument("--prompt", required=True)
     pi.add_argument("--folder", required=True)
     pi.add_argument("--reference", default=None, help="Optional target-scene reference image")
     pi.add_argument("--aspect-ratio", dest="aspect_ratio", default=None)
+    pi.add_argument("--resolution", default=DEFAULT_IMAGE_RESOLUTION, choices=list(IMAGE_RESOLUTIONS),
+                    help=f"Output still resolution (default {DEFAULT_IMAGE_RESOLUTION}; 1K ~$0.05, 2K ~$0.07)")
+    pi.add_argument("--output-format", dest="output_format", default=DEFAULT_IMAGE_OUTPUT_FORMAT,
+                    choices=list(IMAGE_OUTPUT_FORMATS),
+                    help=f"Output still image format (default {DEFAULT_IMAGE_OUTPUT_FORMAT})")
+    pi.add_argument("--image-model", dest="image_model", default=IMAGE_MODEL,
+                    help=f"Fal image-edit endpoint (default {IMAGE_MODEL}; legacy Nano Banana 2/2.1 IDs auto-map here)")
     pi.add_argument("--no-cinematic", dest="cinematic", action="store_false",
                     help="Skip the baked-in cinematic look layer")
     pi.set_defaults(func=cmd_image, cinematic=True)
